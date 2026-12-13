@@ -1,0 +1,27 @@
+# 草案：部署时经 Portainer 建 Stack，env 值放 Stack 环境变量，不写死在仓库。
+services:
+  ltxlib-torznab:
+    image: ghcr.io/nj106/ltxlib-torznab:latest
+    container_name: ltxlib-torznab
+    network_mode: bridge
+    restart: unless-stopped
+    mem_limit: 256m
+    ports:
+      - "9697:9697"
+    volumes:
+      - ltxlib_torznab_data:/data
+    environment:
+      - PORT=9697
+      - DATA_DIR=/data
+      - TORZNAB_API_KEY=${TORZNAB_API_KEY}
+      - GATE_URL=${GATE_URL}
+      - GATE_API_KEY=${GATE_API_KEY}
+      - HTTP_PROXY=${HTTP_PROXY}
+      - HTTPS_PROXY=${HTTPS_PROXY}
+      - NO_PROXY=localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+    labels:
+      - com.centurylinklabs.watchtower.enable=true
+
+volumes:
+  ltxlib_torznab_data:
+    name: ltxlib_torznab_data

@@ -89,6 +89,12 @@ class Cache:
             except Exception as e:
                 log('cache save err', type(e).__name__)
         return entry
+    def found_items(self, limit=20):
+        with self.lock:
+            items = [(c, e) for c, e in self.data.items()
+                     if e.get('found') and e.get('link')]
+        items.sort(key=lambda kv: kv[1].get('ts', 0), reverse=True)
+        return items[:limit]
 
 cache = Cache(os.path.join(DATA_DIR, 'cache.json'))
 
@@ -109,6 +115,7 @@ class LtxClient:
         self.gate_backoff_until = 0.0
         self.circuit_until = 0.0
         self.fail_streak = 0
+        self._op = None
         self._load_cookies()
 
     def _cookie_path(self):
@@ -136,16 +143,22 @@ class LtxClient:
             log('cookie save err', type(e).__name__)
 
     def _opener(self):
+        # Must reuse one opener/CookieJar: the crypto-session response sets
+        # cookies that the query request has to carry, else server replies
+        # 428 cryptoSession (verified 2026-12-13).
+        if self._op is not None:
+            return self._op
         cj = http.cookiejar.CookieJar()
         for c in self.cookies:
             cj.set_cookie(http.cookiejar.Cookie(
                 0, c['name'], c['value'], None, False,
                 c.get('domain') or urlparse(BASE).hostname, True, False,
                 c.get('path') or '/', True, False, None, False, None, None, {}))
-        handlers = [urllib.request.HTTPCookieProcessor(cj)]
-        if PROXY:
-            handlers.append(urllib.request.ProxyHandler({'https': PROXY, 'http': PROXY}))
-        return urllib.request.build_opener(*handlers)
+        handlers = [urllib.request.ProxyHandler(
+            {'https': PROXY, 'http': PROXY} if PROXY else {}),
+            urllib.request.HTTPCookieProcessor(cj)]
+        self._op = urllib.request.build_opener(*handlers)
+        return self._op
 
     def _gate(self):
         """Ask solver to pass Turnstile in-browser and return cookies."""
@@ -173,6 +186,7 @@ class LtxClient:
         # expires_at: epoch seconds; default assume 1h if absent
         self.cookie_expires = d.get('expires_at') or (time.time() + 3600)
         self.sid = None
+        self._op = None
         self._save_cookies()
         log('gate ok, cookies', len(cookies))
 
@@ -260,7 +274,7 @@ class LtxClient:
                                 'metadata': True, 'limit': 4})
             if st == 200:
                 break
-            if st in (401, 403):
+            if st in (401, 403, 428):
                 log('gate/session rejected', st, 're-gate')
                 self.cookies = []
                 self.sid = None
@@ -328,8 +342,21 @@ def search_xml(code, entry):
             '<link>%s</link><description>ltxlib LTX indexer</description>'
             % escape(BASE))
     tail = '</channel></rss>'
+    if code is None and entry is None:
+        # Empty-q search (Prowlarr indexer test): return cached hits so
+        # the test sees results instead of failing the indexer.
+        items = cache.found_items()
+        if not items:
+            seed = os.environ.get('LTX_TEST_CODE', 'SNOS-494')
+            entry = client.query(seed)
+            if entry.get('found'):
+                items = [(seed, entry)]
+        return head + ''.join(item_xml(c, e) for c, e in items) + tail
     if not code or not entry or not entry.get('found'):
         return head + tail
+    return head + item_xml(code, entry) + tail
+
+def item_xml(code, entry):
     title = '%s-LTX%s' % (code, '-C' if entry.get('chinese') else '')
     link = entry['link']
     link_type = entry.get('linkType') or 'magnet'
@@ -354,7 +381,7 @@ def search_xml(code, entry):
     ) % (escape(title), escape(code), escape(link), escape(BASE), escape(code),
          pub, PLACEHOLDER_SIZE, escape(link, {'"': '&quot;'}), PLACEHOLDER_SIZE,
          enc_type, PLACEHOLDER_SIZE, PLACEHOLDER_SEEDERS, PLACEHOLDER_SEEDERS)
-    return head + item + tail
+    return item
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):

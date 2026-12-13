@@ -177,3 +177,17 @@ JSON 缓存 TTL、过门委托客户端、加密会话客户端、串行限流+�
 3. 端口 9697、mem_limit 256m 是否可
 4. 占位值：size 6 GiB、seeders 10 是否可
 5. Prowlarr 优先级 ltxlib=10 是否可
+
+## 13. 部署实测修正（2026-12-13）
+
+- 镜像 digest sha256:8414dd1a…，NAS Stack 232/ep6，Prowlarr 索引器 id 3（优先级 10），
+  SakuraMedia 索引器条目 ltxlib（kind bt，挂 115 下载器 id 1）。
+- **428 cryptoSession 根因**：crypto 会话响应设置的 cookie 必须由同一 CookieJar
+  带到查询请求；app.py 原每请求新建 opener 丢失该 cookie，查询恒 428。
+  修复：LtxClient 复用单一 opener，过门后重建；428 纳入重新过门分支。
+- **Prowlarr 测试搜索不带 q**：空 q 返回缓存命中条目（无缓存时查 LTX_TEST_CODE
+  默认 SNOS-494），否则 Prowlarr 判定索引器无结果拒绝创建。
+- ed2k-only 实测：适配器 enclosure type=application/x-ed2k，Prowlarr 正常收录，
+  SakuraMedia 候选 eligible=True（DASS-151）。
+- 注意：修复版 app.py 已注入运行容器验证；仓库代码需同步推送重建镜像，
+  否则容器重建/Watchtower 更新会回到旧代码。

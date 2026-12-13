@@ -170,13 +170,21 @@ class LtxClient:
         headers = {'Content-Type': 'application/json'}
         if GATE_API_KEY:
             headers['Authorization'] = 'Bearer ' + GATE_API_KEY
-        req = urllib.request.Request(GATE_URL, data=body, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=180) as r:
-                d = json.load(r)
-        except Exception as e:
-            self.gate_backoff_until = time.time() + 300
-            raise GateError('gate request failed: ' + type(e).__name__)
+        d = None
+        for attempt in range(2):
+            req = urllib.request.Request(GATE_URL, data=body, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=180) as r:
+                    d = json.load(r)
+                break
+            except Exception as e:
+                # Solver occasionally returns no turnstile token; one
+                # internal retry absorbs that transient failure.
+                log('gate attempt', attempt, 'failed', type(e).__name__)
+                if attempt == 1:
+                    self.gate_backoff_until = time.time() + 300
+                    raise GateError('gate request failed: ' + type(e).__name__)
+                time.sleep(5)
         cookies = d.get('cookies') or []
         if not cookies:
             self.gate_backoff_until = time.time() + 300
@@ -253,11 +261,16 @@ class LtxClient:
                 entry = self._query_remote(code)
                 self.fail_streak = 0
             except Exception as e:
-                self.fail_streak += 1
+                # Gate backoff is already rate-limited by gate_backoff_until;
+                # counting it here opened a 30m circuit on top of a transient
+                # solver failure and hid in-stock titles (JUL-959, 2026-12-13).
+                if 'gate backoff' not in str(e):
+                    self.fail_streak += 1
                 log('query err', code, type(e).__name__, str(e)[:120])
                 if self.fail_streak >= 3:
-                    self.circuit_until = time.time() + 1800
-                    log('circuit open 30m')
+                    self.circuit_until = time.time() + 300
+                    self.fail_streak = 0
+                    log('circuit open 5m')
                 # do not cache failures as miss
                 return {'found': False, 'ts': time.time(), 'error': True}
             finally:
@@ -278,6 +291,7 @@ class LtxClient:
                 log('gate/session rejected', st, 're-gate')
                 self.cookies = []
                 self.sid = None
+                self._op = None
                 if attempt == 1:
                     raise GateError('rejected after re-gate')
                 continue

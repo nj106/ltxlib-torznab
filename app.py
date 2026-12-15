@@ -434,12 +434,15 @@ def item_xml(code, entry):
     title = '%s-LTX%s' % (code, '-C' if entry.get('chinese') else '')
     link = entry['link']
     link_type = entry.get('linkType') or 'magnet'
-    enc_type = 'application/x-bittorrent' if link_type == 'magnet' else 'application/x-ed2k'
+    # ed2k passthrough: Prowlarr drops x-ed2k enclosures and falls back to
+    # guid as download URL, so present ed2k as bittorrent + guid=link.
+    enc_type = 'application/x-bittorrent'
+    guid = link if link_type != 'magnet' else 'ltxlib:%s' % code
     pub = time.strftime('%a, %d %b %Y %H:%M:%S +0000',
                         time.gmtime(entry.get('ts') or time.time()))
     item = (
         '<item><title>%s</title>'
-        '<guid isPermaLink="false">ltxlib:%s</guid>'
+        '<guid isPermaLink="false">%s</guid>'
         '<link>%s</link>'
         '<comments>%s/movie/%s</comments>'
         '<pubDate>%s</pubDate>'
@@ -452,7 +455,7 @@ def item_xml(code, entry):
         '<torznab:attr name="downloadvolumefactor" value="0"/>'
         '<torznab:attr name="uploadvolumefactor" value="1"/>'
         '</item>'
-    ) % (escape(title), escape(code), escape(link), escape(BASE), escape(code),
+    ) % (escape(title), escape(guid), escape(link), escape(BASE), escape(code),
          pub, PLACEHOLDER_SIZE, escape(link, {'"': '&quot;'}), PLACEHOLDER_SIZE,
          enc_type, PLACEHOLDER_SIZE, PLACEHOLDER_SEEDERS, PLACEHOLDER_SEEDERS)
     return item

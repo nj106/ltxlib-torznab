@@ -24,8 +24,15 @@ Env:
   LTX_CACHE_TTL_FOUND_S     default 604800 (7d)
   LTX_CACHE_TTL_MISS_S      default 86400 (24h)
   LTX_MIN_INTERVAL_S        default 2
+  PUSHOVER_USER/PUSHOVER_TOKEN[/PUSHOVER_DEVICE]: fault alerts (optional)
+
+Health: 3 consecutive upstream failures (gate/solver/network, gate-backoff
+excluded) open a 5m circuit; while down, searches answer HTTP 503 so
+Prowlarr marks the indexer unavailable and its Pushover health alert
+fires (shared by all four indexers). Direct Pushover here is optional;
+recovery is announced the same way. True misses stay 200-empty.
 """
-import base64, gzip, hashlib, json, os, re, threading, time
+import base64, gzip, hashlib, json, os, re, threading, time, urllib.parse
 import urllib.request, urllib.error, http.cookiejar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -52,6 +59,55 @@ MIN_INTERVAL = float(os.environ.get('LTX_MIN_INTERVAL_S', '2'))
 
 def log(*a):
     print(time.strftime('%Y-%m-%d %H:%M:%S'), *a, flush=True)
+
+ALERT_REPEAT = int(os.environ.get('ALERT_REPEAT_S', str(6 * 3600)))
+_health = {'down': False, 'last_alert': 0.0, 'last_error': ''}
+_health_lock = threading.Lock()
+
+def pushover(title, message):
+    user = os.environ.get('PUSHOVER_USER', '').strip()
+    token = os.environ.get('PUSHOVER_TOKEN', '').strip()
+    if not user or not token:
+        log('pushover not configured, alert skipped:', title)
+        return False
+    fields = {'token': token, 'user': user, 'title': title, 'message': message}
+    device = os.environ.get('PUSHOVER_DEVICE', '').strip()
+    if device:
+        fields['device'] = device
+    def send():
+        try:
+            req = urllib.request.Request(
+                'https://api.pushover.net/1/messages.json',
+                data=urllib.parse.urlencode(fields).encode(),
+                headers={'User-Agent': 'ltxlib-torznab'})
+            with urllib.request.build_opener(
+                    urllib.request.ProxyHandler()).open(req, timeout=20) as r:
+                log('pushover sent', title, r.status)
+        except Exception as e:  # never log fields: they carry credentials
+            log('pushover send failed', title, type(e).__name__)
+    threading.Thread(target=send, daemon=True).start()
+    return True
+
+def record_down(err):
+    now = time.time(); alert = None
+    with _health_lock:
+        _health['last_error'] = f"{type(err).__name__}: {err}"[:200]
+        if not _health['down'] or now - _health['last_alert'] >= ALERT_REPEAT:
+            _health['last_alert'] = now
+            alert = (f"连续上游查询失败（{_health['last_error']}），疑似过门求解器"
+                     "或 ltxlib 上游故障。已熔断停查 5 分钟，恢复后自动通知。")
+        _health['down'] = True
+    if alert:
+        log('upstream fault:', alert)
+        pushover('ltxlib 索引器故障', alert)
+
+def record_up():
+    with _health_lock:
+        was_down = _health['down']
+        _health.update(down=False, last_error='')
+    if was_down:
+        log('upstream recovered')
+        pushover('ltxlib 索引器已恢复', '上游查询恢复正常，熔断已解除。')
 
 def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b'=').decode()
 def ub64(s): return base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
@@ -253,13 +309,14 @@ class LtxClient:
                 return hit
             if time.time() < self.circuit_until:
                 log('circuit open, skip', code)
-                return {'found': False, 'ts': time.time(), 'circuit': True}
+                return {'found': False, 'ts': time.time(), 'circuit': True, 'down': True}
             wait = MIN_INTERVAL - (time.time() - self.last_call)
             if wait > 0:
                 time.sleep(wait)
             try:
                 entry = self._query_remote(code)
                 self.fail_streak = 0
+                record_up()
             except Exception as e:
                 # Gate backoff is already rate-limited by gate_backoff_until;
                 # counting it here opened a 30m circuit on top of a transient
@@ -267,12 +324,15 @@ class LtxClient:
                 if 'gate backoff' not in str(e):
                     self.fail_streak += 1
                 log('query err', code, type(e).__name__, str(e)[:120])
+                down = False
                 if self.fail_streak >= 3:
                     self.circuit_until = time.time() + 300
                     self.fail_streak = 0
+                    down = True
                     log('circuit open 5m')
+                    record_down(e)
                 # do not cache failures as miss
-                return {'found': False, 'ts': time.time(), 'error': True}
+                return {'found': False, 'ts': time.time(), 'error': True, 'down': down}
             finally:
                 self.last_call = time.time()
             return cache.put(code, entry)
@@ -423,9 +483,16 @@ class Handler(BaseHTTPRequestHandler):
         if t in ('search', 'tvsearch', 'movie'):
             code = extract_code(qs.get('q', ''))
             if not code:
+                if time.time() < client.circuit_until:
+                    return self._send('<?xml version="1.0"?><error code="900" '
+                                      'description="ltxlib upstream fault (circuit open)"/>',
+                                      status=503)
                 return self._send(search_xml(None, None))
             entry = client.query(code)
             log('search', code, 'found' if entry.get('found') else 'miss')
+            if entry.get('down'):
+                return self._send('<?xml version="1.0"?><error code="900" '
+                                  'description="ltxlib upstream fault"/>', status=503)
             return self._send(search_xml(code, entry))
         return self._send('<?xml version="1.0"?><error code="202" '
                           'description="No such function"/>', status=400)
@@ -433,5 +500,6 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == '__main__':
     os.makedirs(DATA_DIR, exist_ok=True)
     log('ltxlib-torznab listening on', PORT, 'gate', bool(GATE_URL),
-        'proxy', bool(PROXY))
+        'proxy', bool(PROXY),
+        'pushover', bool(os.environ.get('PUSHOVER_TOKEN')))
     ThreadingHTTPServer(('0.0.0.0', PORT), Handler).serve_forever()

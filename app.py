@@ -364,10 +364,14 @@ class LtxClient:
                 continue
             if not it.get('link'):
                 continue
-            if it.get('linkType') == 'magnet':
+            # support both magnet and ed2k; prefer magnet when both
+            # exist (SakuraMedia candidate submit still rejects ed2k,
+            # issue #9), ed2k-only passes through as-is.
+            if it.get('linkType') == 'magnet' or it['link'].startswith('magnet:'):
                 pick = it
                 break
-            pick = pick or it
+            if pick is None and it['link'].startswith('ed2k://'):
+                pick = it
         if not pick:
             return {'found': False}
         entry = {'found': True, 'linkType': pick.get('linkType') or 'magnet',
@@ -419,7 +423,8 @@ def search_xml(code, entry):
     if code is None and entry is None:
         # Empty-q search (Prowlarr indexer test): return cached hits so
         # the test sees results instead of failing the indexer.
-        items = cache.found_items()
+        items = [(c, e) for c, e in cache.found_items()
+                 if (e.get('link') or '').startswith(('magnet:', 'ed2k://'))]
         if not items:
             seed = os.environ.get('LTX_TEST_CODE', 'SNOS-494')
             entry = client.query(seed)
@@ -433,11 +438,8 @@ def search_xml(code, entry):
 def item_xml(code, entry):
     title = '%s-LTX%s' % (code, '-C' if entry.get('chinese') else '')
     link = entry['link']
-    link_type = entry.get('linkType') or 'magnet'
-    # ed2k passthrough: Prowlarr drops x-ed2k enclosures and falls back to
-    # guid as download URL, so present ed2k as bittorrent + guid=link.
     enc_type = 'application/x-bittorrent'
-    guid = link if link_type != 'magnet' else 'ltxlib:%s' % code
+    guid = link if link.startswith('ed2k://') else 'ltxlib:%s' % code
     pub = time.strftime('%a, %d %b %Y %H:%M:%S +0000',
                         time.gmtime(entry.get('ts') or time.time()))
     item = (

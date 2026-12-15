@@ -11,6 +11,10 @@ assert app.extract_code('snos494') == 'SNOS-494'
 assert app.extract_code('FC2-PPV-21234567') == 'FC2-PPV-21234567'
 empty = app.search_xml('XXXX-000', {'found':False})
 assert '<item>' not in empty
+# ed2k-only passes through (guid=ed2k link); candidate submit still
+# rejects ed2k downstream (SakuraMedia issue #9), indexer supports it
+ed = app.search_xml('DASS-151', {'found':True,'linkType':'ed2k','link':'ed2k://|file|x.mp4|1|ABC|/'})
+assert '<item>' in ed and '<guid isPermaLink="false">ed2k://|file|x.mp4|1|ABC|/</guid>' in ed
 assert '<caps>' in app.caps_xml()
 # gate backoff must not open the circuit (JUL-959 regression)
 c = app.LtxClient.__new__(app.LtxClient)

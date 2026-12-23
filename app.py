@@ -17,6 +17,9 @@ Env:
   LTX_SITEKEY               Turnstile sitekey
   GATE_URL                  solver gate endpoint, e.g. http://10.10.10.50:5077/ltx-gate
   GATE_API_KEY              optional bearer for GATE_URL
+  LTX_ACCOUNT_COOKIE        account session Cookie header value (name=value; ...);
+                            when set, tried first and gate is only a fallback
+  LTX_ACCOUNT_UA            optional UA matching the browser that logged in
   HTTP_PROXY/HTTPS_PROXY    egress proxy for ltxlib calls
   DATA_DIR                  cache/cookie dir (default /data)
   LTX_PLACEHOLDER_SIZE_GIB  default 6
@@ -48,6 +51,8 @@ API_KEY = os.environ.get('TORZNAB_API_KEY', '')
 BASE = os.environ.get('LTX_BASE', 'https://ltxlib.dpdns.org').rstrip('/')
 SITEKEY = os.environ.get('LTX_SITEKEY', '0x4AAAAAAGBeK1fYUja428JN')
 GATE_URL = os.environ.get('GATE_URL', '')
+ACCOUNT_COOKIE = os.environ.get('LTX_ACCOUNT_COOKIE', '').strip()
+ACCOUNT_UA = os.environ.get('LTX_ACCOUNT_UA', '').strip()
 GATE_API_KEY = os.environ.get('GATE_API_KEY', '')
 PROXY = os.environ.get('HTTPS_PROXY') or os.environ.get('HTTP_PROXY') or ''
 DATA_DIR = os.environ.get('DATA_DIR', '/data')
@@ -158,6 +163,19 @@ cache = Cache(os.path.join(DATA_DIR, 'cache.json'))
 class GateError(Exception):
     pass
 
+def parse_cookie_header(raw):
+    out = []
+    for part in raw.split(';'):
+        part = part.strip()
+        if '=' not in part:
+            continue
+        name, value = part.split('=', 1)
+        name, value = name.strip(), value.strip()
+        if name:
+            out.append({'name': name, 'value': value,
+                        'domain': urlparse(BASE).hostname, 'path': '/'})
+    return out
+
 class LtxClient:
     """Encrypted-session client; gate cookies delegated to solver."""
     def __init__(self):
@@ -172,7 +190,16 @@ class LtxClient:
         self.circuit_until = 0.0
         self.fail_streak = 0
         self._op = None
+        self.account_mode = bool(ACCOUNT_COOKIE)
         self._load_cookies()
+        if self.account_mode:
+            self.cookies = parse_cookie_header(ACCOUNT_COOKIE)
+            if ACCOUNT_UA:
+                self.ua = ACCOUNT_UA
+            # Account session expiry is unknown; trust it until the server
+            # rejects it (403 verify), then fall back to gate.
+            self.cookie_expires = time.time() + 365 * 86400
+            log('account cookie mode, cookies', len(self.cookies))
 
     def _cookie_path(self):
         return os.path.join(DATA_DIR, 'gate-cookies.json')
@@ -255,6 +282,8 @@ class LtxClient:
         log('gate ok, cookies', len(cookies))
 
     def _ensure_gate(self):
+        if self.account_mode and self.cookies:
+            return
         if not self.cookies or time.time() > self.cookie_expires - 600:
             self._gate()
 
@@ -267,8 +296,22 @@ class LtxClient:
             data=json.dumps({'v': 1, 'publicKey': b64u(pub)}).encode(),
             headers={'Content-Type': 'application/json', 'User-Agent': self.ua,
                      'Origin': BASE, 'Referer': BASE + '/'})
-        with self._opener().open(req, timeout=30) as r:
-            d = json.load(r)
+        try:
+            with self._opener().open(req, timeout=30) as r:
+                d = json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and self.account_mode:
+                log('account cookie rejected at crypto session', e.code,
+                    'falling back to gate; refresh LTX_ACCOUNT_COOKIE')
+                pushover('ltxlib 账号会话失效',
+                         '账号 cookie 建会话被拒，已回退过门求解器。'
+                         '请重新登录 ltxlib 并更新 Portainer Stack 236 的 LTX_ACCOUNT_COOKIE。')
+                self.account_mode = False
+                self.cookies = []
+                self._op = None
+                self._gate()
+                return self._new_session()
+            raise
         self.sid = d['sid']
         sp = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ub64(d['publicKey']))
         key = HKDF(hashes.SHA256(), 32, ub64(d['salt']),
@@ -349,6 +392,13 @@ class LtxClient:
                 break
             if st in (401, 403, 428):
                 log('gate/session rejected', st, 're-gate')
+                if self.account_mode:
+                    log('account cookie rejected, falling back to gate; '
+                        'refresh LTX_ACCOUNT_COOKIE in Portainer Stack env')
+                    pushover('ltxlib 账号会话失效',
+                             '账号 cookie 被拒，已回退过门求解器。'
+                             '请重新登录 ltxlib 并更新 Portainer Stack 236 的 LTX_ACCOUNT_COOKIE。')
+                    self.account_mode = False
                 self.cookies = []
                 self.sid = None
                 self._op = None

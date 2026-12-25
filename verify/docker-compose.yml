@@ -19,6 +19,12 @@ services:
       - GATE_API_KEY=${GATE_API_KEY:-}
       - VERIFY_TIMEZONE=${VERIFY_TIMEZONE:-America/New_York}
       - VERIFY_LOCALE=${VERIFY_LOCALE:-en-US}
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8192/health', timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
     labels:
       - com.centurylinklabs.watchtower.enable=true
 

@@ -16,6 +16,8 @@ Env:
   LTX_BASE                  default https://ltxlib.dpdns.org
   LTX_SITEKEY               Turnstile sitekey
   GATE_URL                  solver gate endpoint, e.g. http://10.10.10.50:5077/ltx-gate
+  BYPARR_URL                Byparr base, e.g. http://10.10.10.50:8191 (tried before GATE_URL)
+  BYPARR_WAIT_S             seconds to let page JS finish verify (default 10)
   GATE_API_KEY              optional bearer for GATE_URL
   LTX_ACCOUNT_COOKIE        account session Cookie header value (name=value; ...);
                             when set, tried first and gate is only a fallback
@@ -51,6 +53,8 @@ API_KEY = os.environ.get('TORZNAB_API_KEY', '')
 BASE = os.environ.get('LTX_BASE', 'https://ltxlib.dpdns.org').rstrip('/')
 SITEKEY = os.environ.get('LTX_SITEKEY', '0x4AAAAAAGBeK1fYUja428JN')
 GATE_URL = os.environ.get('GATE_URL', '')
+BYPARR_URL = os.environ.get('BYPARR_URL', '').rstrip('/')
+BYPARR_WAIT_S = int(os.environ.get('BYPARR_WAIT_S', '10'))
 ACCOUNT_COOKIE = os.environ.get('LTX_ACCOUNT_COOKIE', '').strip()
 ACCOUNT_UA = os.environ.get('LTX_ACCOUNT_UA', '').strip()
 GATE_API_KEY = os.environ.get('GATE_API_KEY', '')
@@ -243,8 +247,55 @@ class LtxClient:
         self._op = urllib.request.build_opener(*handlers)
         return self._op
 
+    def _byparr_gate(self):
+        """Open ltxlib via Byparr (page-type solver); reuse returned cookies.
+
+        The homepage JS runs Turnstile + POST /api/verify itself; if that
+        completed, returned cookies include ltx_pass. If not, raise with
+        cookie names only (never values) so caller can fall back loudly.
+        """
+        body = json.dumps({'cmd': 'request.get', 'url': BASE + '/',
+                           'maxTimeout': 120000,
+                           'waitInSeconds': BYPARR_WAIT_S}).encode()
+        req = urllib.request.Request(BYPARR_URL + '/v1', data=body,
+                                     headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=150) as r:
+            d = json.load(r)
+        sol = d.get('solution') or {}
+        cookies = sol.get('cookies') or []
+        names = sorted(c.get('name', '?') for c in cookies)
+        log('byparr status', d.get('status'), 'http', sol.get('status'),
+            'cookie names', names)
+        if not any(c.get('name') == 'ltx_pass' for c in cookies):
+            raise GateError('byparr returned no ltx_pass, cookies=' + ','.join(names))
+        self.cookies = [{'name': c['name'], 'value': c['value'],
+                         'domain': (c.get('domain') or urlparse(BASE).hostname).lstrip('.'),
+                         'path': c.get('path') or '/'} for c in cookies]
+        self.ua = sol.get('userAgent') or self.ua
+        exp = [c.get('expiry') or c.get('expires') for c in cookies
+               if c.get('name') == 'ltx_pass']
+        self.cookie_expires = exp[0] if exp and exp[0] else time.time() + 3600
+        self.sid = None
+        self._op = None
+        self._save_cookies()
+        log('byparr gate ok, cookies', len(cookies))
+
     def _gate(self):
-        """Ask solver to pass Turnstile in-browser and return cookies."""
+        """Pass gate: Byparr first, legacy turnstile-solver as fallback."""
+        if BYPARR_URL:
+            if time.time() < self.gate_backoff_until:
+                raise GateError('gate backoff')
+            try:
+                return self._byparr_gate()
+            except Exception as e:
+                log('byparr gate failed:', type(e).__name__, str(e)[:160])
+                if not GATE_URL:
+                    self.gate_backoff_until = time.time() + 300
+                    pushover('ltxlib Byparr 过门失败',
+                             'Byparr 未拿到 ltx_pass（%s）。请检查 Stack 238，'
+                             '或填 LTX_ACCOUNT_COOKIE 走账号路线。' % str(e)[:120])
+                    raise GateError('byparr gate failed: ' + str(e)[:120])
+                log('falling back to legacy GATE_URL solver')
         if not GATE_URL:
             raise GateError('GATE_URL not configured')
         if time.time() < self.gate_backoff_until:
@@ -554,7 +605,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == '__main__':
     os.makedirs(DATA_DIR, exist_ok=True)
-    log('ltxlib-torznab listening on', PORT, 'gate', bool(GATE_URL),
+    log('ltxlib-torznab listening on', PORT, 'byparr', bool(BYPARR_URL), 'gate', bool(GATE_URL),
         'proxy', bool(PROXY),
         'pushover', bool(os.environ.get('PUSHOVER_TOKEN')))
     ThreadingHTTPServer(('0.0.0.0', PORT), Handler).serve_forever()

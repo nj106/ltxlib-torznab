@@ -128,6 +128,7 @@ def gate(base, sitekey, action, force=False):
     with _lock:
         if not force and _cache_valid():
             log('cache hit, cookies', [c.get('name') for c in _cache['cookies']])
+            _save_cache()
             return dict(_cache)
         # The US egress pool rotates IPs between connections; the engine's
         # drift guard aborts before any token exists, so retrying the whole

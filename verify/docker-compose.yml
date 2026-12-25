@@ -1,0 +1,27 @@
+services:
+  ltxlib-verify:
+    image: ghcr.io/nj106/ltxlib-verify:latest
+    container_name: ltxlib-verify
+    network_mode: bridge
+    restart: unless-stopped
+    mem_limit: 1536m
+    shm_size: 1g
+    ports:
+      - "8192:8192"
+    volumes:
+      - ltxlib_verify_data:/data
+    environment:
+      - PORT=8192
+      - DATA_DIR=/data
+      - HTTP_PROXY=${HTTP_PROXY}
+      - HTTPS_PROXY=${HTTPS_PROXY}
+      - NO_PROXY=localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+      - GATE_API_KEY=${GATE_API_KEY:-}
+      - VERIFY_TIMEZONE=${VERIFY_TIMEZONE:-America/New_York}
+      - VERIFY_LOCALE=${VERIFY_LOCALE:-en-US}
+    labels:
+      - com.centurylinklabs.watchtower.enable=true
+
+volumes:
+  ltxlib_verify_data:
+    name: ltxlib_verify_data

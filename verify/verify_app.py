@@ -76,12 +76,12 @@ async def _solve(base, sitekey, action):
         '</head><body><div class="cf-turnstile" style="background:white;" '
         f'data-sitekey="{sitekey}" data-action="{action}"></div></body></html>'
     )
-    kwargs = {'headless': HEADLESS, 'timezone': TIMEZONE}
+    kwargs = {'headless': HEADLESS, 'timezone': TIMEZONE, 'locale': LOCALE}
     if PROXY:
         kwargs['proxy'] = {'server': PROXY}
     async with InvisiblePlaywright(**kwargs) as browser:
-        ctx = await browser.new_context(locale=LOCALE, timezone_id=TIMEZONE)
-        page = await ctx.new_page()
+        page = await browser.new_page()
+        ctx = page.context
         await page.route(base + '/', lambda r: r.fulfill(body=html, content_type='text/html'))
         await page.goto(base + '/', timeout=60000)
         try:
@@ -129,7 +129,21 @@ def gate(base, sitekey, action, force=False):
         if not force and _cache_valid():
             log('cache hit, cookies', [c.get('name') for c in _cache['cookies']])
             return dict(_cache)
-        cookies, ua = asyncio.run(_solve(base, sitekey, action))
+        # The US egress pool rotates IPs between connections; the engine's
+        # drift guard aborts before any token exists, so retrying the whole
+        # session is cheap and does not burn verify calls.
+        last = None
+        for attempt in range(5):
+            try:
+                cookies, ua = asyncio.run(_solve(base, sitekey, action))
+                break
+            except Exception as e:
+                last = e
+                log('solve attempt', attempt, 'failed', type(e).__name__, str(e)[:120])
+                if 'token' in str(e) or 'verify HTTP' in str(e):
+                    raise
+        else:
+            raise last
         names = [c.get('name') for c in cookies]
         log('solved cookies', names)
         if 'ltx_pass' not in names:
